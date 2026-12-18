@@ -103,7 +103,7 @@ jobs:
             | sed -E 's/"(token|access_token)":"[^"]*"/"\1":"***"/g' | head -n 12 || true
 
       - name: Build and push image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: true
@@ -149,14 +149,32 @@ jobs:
           else
             echo ">>> no_proxy 未覆盖 registry 地址 -> buildkitd 对 Harbor 会走代理"
           fi
+            echo "=== buildkitd 实际加载的配置 ==="
+          docker exec "$CID" cat /etc/buildkit/buildkitd.toml || true
+          TOMLKEY=$(docker exec "$CID" sed -n 's/^\[registry\."\(.*\)"\]$/\1/p' /etc/buildkit/buildkitd.toml 2>/dev/null | head -1)
+          if [ "$TOMLKEY" = "$REG" ]; then
+            echo "buildkitd.toml registry key == 推送地址 ✓"
+          else
+            echo ">>> buildkitd.toml registry key 与推送地址不一致！"
+          fi
+          echo "=== buildx 客户端 config.json 凭证核对 ==="
+          CFG="$RUNNER_TEMP/.docker-temp/config.json"
+          if [ -f "$CFG" ] && grep -q "\"$REG\"" "$CFG"; then
+            echo "config.json 存在与推送地址一致的 key ✓"
+          else
+            echo ">>> config.json 中没有与推送地址一致的 key！"
+          fi
+          grep -q '"auth"' "$CFG" 2>/dev/null && echo "auth 字段存在 ✓" || echo ">>> auth 字段缺失！"
           echo "=== 容器内直连 /v2/（不走代理；401 属正常 challenge）==="
           docker exec "$CID" sh -c 'unset http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; wget -S -O /dev/null "http://'"$REG"'/v2/" 2>&1 | head -6' || true
           echo "=== 容器内带凭据申请 push token —— 直连 ==="
           docker exec "$CID" sh -c 'unset http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; wget -S -O /dev/null "http://'"$USER"':'"$PASS"'@'"$REG"'/service/token?service=harbor-registry&scope=repository:'"$PROJ"'/my-app:pull,push" 2>&1 | head -10' || true
           echo "=== 容器内带凭据申请 push token —— 走代理 ==="
           docker exec "$CID" sh -c 'wget -S -O /dev/null "http://'"$USER"':'"$PASS"'@'"$REG"'/service/token?service=harbor-registry&scope=repository:'"$PROJ"'/my-app:pull,push" 2>&1 | head -10' || true
-          echo "=== buildkitd 日志尾部（debug=true，含 token 请求细节）==="
-          docker logs --tail 100 "$CID" 2>&1 | tail -60 || true
+          echo "=== buildkitd 日志中 token/401 相关行（已脱敏）==="
+          docker logs "$CID" 2>&1 | grep -iE 'service/token|authorization|status="(401|403)' \
+            | sed -E 's/authorization="[^"]*"/authorization="***"/Ig; s/Bearer [A-Za-z0-9._\-]+/Bearer ***/g' \
+            | tail -30 || true
       # ===== 诊断步骤结束 =====
 
       - name: Checkout deploy repo
