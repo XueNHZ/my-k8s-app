@@ -72,19 +72,26 @@ jobs:
         env:
            DOCKER_CONFIG: ${{ runner.temp }}/.docker-temp
 
-      - name: Debug Harbor auth
-        env:
-           DOCKER_CONFIG: ${{ runner.temp }}/.docker-temp
-        run: |
-            # 1. 确认登录后 config.json 确实生成且包含对应 registry key（不输出密码）
-            ls -la "${{ runner.temp }}/.docker-temp"
-            sed 's/"auth":.*/"auth": "***"/' "${{ runner.temp }}/.docker-temp/config.json"
 
-              # 2. 直接测试 Harbor API：确认该项目存在，且用该凭据能查到项目信息
-             curl -sS -o /dev/null -w "Harbor project API HTTP status: %{http_code}\n" \
-              -u "${{ secrets.HARBOR_USERNAME }}:${{ secrets.HARBOR_PASSWORD }}" \
-               "http://${{ env.HARBOR_REGISTRY }}/api/v2.0/projects?name=${{ env.HARBOR_PROJECT }}"
-      
+      - name: Pinpoint Harbor 401
+        env:
+            DOCKER_CONFIG: ${{ runner.temp }}/.docker-temp
+        run: |
+            echo "=== 1. 项目是否存在 & 是否为 ProxyCache（返回 [] 则项目不存在）==="
+            curl -sS -u "${{ secrets.HARBOR_USERNAME }}:${{ secrets.HARBOR_PASSWORD }}" \
+              "http://${{ env.HARBOR_REGISTRY }}/api/v2.0/projects?name=${{ env.HARBOR_PROJECT }}"
+            echo ""
+
+            echo "=== 2. 查看 /v2/ 的 WWW-Authenticate（确认 token realm 和 service）==="
+                  curl -sS -I "http://${{ env.HARBOR_REGISTRY }}/v2/" | grep -iE 'HTTP/|www-authenticate'
+
+            echo "=== 3. 直接测试 push token 申请（与 buildx push 完全相同的鉴权接口）==="
+            curl -sS -i -u "${{ secrets.HARBOR_USERNAME }}:${{ secrets.HARBOR_PASSWORD }}" \
+                  "http://${{ env.HARBOR_REGISTRY }}/service/token?service=harbor-registry&scope=repository:${{ env.HARBOR_PROJECT }}/my-app:pull,push" \
+                  | sed -E 's/"(token|access_token)":"[^"]*"/"\1":"***"/g' | head -n 20
+
+
+
       - name: Build and push image
         uses: docker/build-push-action@v5
         with:
