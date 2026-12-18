@@ -34,7 +34,7 @@ jobs:
               network=host
               env.http_proxy=${{ secrets.BUILD_HTTP_PROXY }}
               env.https_proxy=${{ secrets.BUILD_HTTP_PROXY }}
-              env.no_proxy="${{ secrets.HARBOR_HOST }},${{ secrets.HARBOR_REGISTRY }},localhost,127.0.0.1"
+              "env.no_proxy=${{ secrets.HARBOR_HOST }},${{ secrets.HARBOR_REGISTRY }},localhost,127.0.0.1"
           buildkitd-config-inline: |
             [registry."${{ secrets.HARBOR_REGISTRY }}"]
               http = true
