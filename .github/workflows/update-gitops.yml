@@ -41,7 +41,6 @@ jobs:
             debug = true
             [registry."${{ secrets.HARBOR_REGISTRY }}"]
               http = true
-              insecure = true
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/.docker-temp
 
