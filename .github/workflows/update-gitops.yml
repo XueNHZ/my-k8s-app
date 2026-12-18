@@ -73,12 +73,12 @@ jobs:
           PROXY: ${{ secrets.BUILD_HTTP_PROXY }}
           REG: ${{ secrets.HARBOR_REGISTRY }}
         run: |
-          echo "=== 直连 /v2/（正常应包含 WWW-Authenticate）==="
-          curl -sS -i --noproxy '*' --max-time 15 "http://$REG/v2/" | head -8 || true
-          echo ""
-          echo "=== 强制走代理 /v2/（若这里没有 WWW-Authenticate，即代理破坏了鉴权 challenge）==="
-          curl -sS -i --proxy "$PROXY" --max-time 15 "http://$REG/v2/" | head -8 || true
-
+          echo "=== 直连 http:// /v2/ ==="
+          curl -sS -I --noproxy '*' --max-time 15 "http://$REG/v2/" | grep -iE 'HTTP/|www-authenticate' || true
+          echo "=== 强制走代理 http:// /v2/ ==="
+          curl -sS -I --proxy "$PROXY" --max-time 15 "http://$REG/v2/" | grep -iE 'HTTP/|www-authenticate' || true
+          echo "=== 直连 https:// /v2/（buildkitd 之前走的路径）==="
+          curl -sS -I -k --noproxy '*' --max-time 15 "https://$REG/v2/" | grep -iE 'HTTP/|www-authenticate' || true
       - name: Login to Harbor
         uses: docker/login-action@v3
         with:
