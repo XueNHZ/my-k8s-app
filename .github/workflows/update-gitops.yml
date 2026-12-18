@@ -35,13 +35,13 @@ jobs:
             PASS: ${{ secrets.HARBOR_PASSWORD }}
             PROJ: ${{ env.HARBOR_PROJECT }}
         run: |
-             CID=$(docker ps -q --filter "name=buildx_buildkit" | head -1)
-             echo "=== buildkitd 容器内实际生效的 proxy env ==="
-             docker exec "$CID" env | grep -i proxy || echo "(none)"
-             echo "=== 容器内无凭据请求 /v2/ ==="
-             docker exec "$CID" sh -c 'wget -S -O /dev/null "http://'"$REG"'/v2/" 2>&1 | head -6'
-             echo "=== 容器内带凭据申请 push token（与 buildx 相同接口）==="
-             docker exec "$CID" sh -c 'wget -S -O /dev/null "http://'"$USER"':'"$PASS"'@'"$REG"'/service/token?service=harbor-registry&scope=repository:'"$PROJ"'/my-app:pull,push" 2>&1 | head -8'
+              CID=$(docker ps -q --filter "name=buildx_buildkit" | head -1)
+              echo "=== buildkitd 容器内实际生效的 proxy env ==="
+              docker exec "$CID" env | grep -i proxy || echo "(none)"
+              echo "=== 容器内无凭据请求 /v2/ ==="
+              docker exec "$CID" sh -c 'wget -S -O /dev/null "http://'"$REG"'/v2/" 2>&1 | head -6'
+              echo "=== 容器内带凭据申请 push token（与 buildx 相同接口）==="
+              docker exec "$CID" sh -c 'wget -S -O /dev/null "http://'"$USER"':'"$PASS"'@'"$REG"'/service/token?service=              harbor-registry&scope=repository:'"$PROJ"'/my-app:pull,push" 2>&1 | head -8'
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
