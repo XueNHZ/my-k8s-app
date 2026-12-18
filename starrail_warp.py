@@ -6,10 +6,18 @@
 
 用法:
     python starrail_warp.py                 # 自动找链接 -> 全量拉取 -> 落盘 -> 打印统计
-    python starrail_warp.py --url "<链接>"   # 手动指定跃迁记录链接
+    python starrail_warp.py --list           # 列出本地已保存的所有账号（不联网）
+    python starrail_warp.py --account 123456 # 只更新指定 UID 的账号
+    python starrail_warp.py --url "<链接>"   # 手动指定跃迁记录链接（只抓这一个账号）
     python starrail_warp.py --stats-only     # 只读本地已有数据，不联网
     python starrail_warp.py --out ./data     # 指定数据目录
     python starrail_warp.py --lang en-us     # 指定返回语言(默认 zh-cn)
+
+多账号:
+    authkey 与账号绑定，无法用一个链接查别的账号。抓第二个账号的做法是：
+      游戏内登出 -> 登录目标账号 -> 跃迁 -> 查看详情（生成该账号的 authkey）-> 重跑本脚本。
+    脚本会把日志里所有还有效的链接都探一遍，按 UID 归组，一次更新全部账号；
+    数据按账号分文件存：<数据目录>/warp_<UID>.json，互不覆盖。
 
 获取跃迁链接:
     1) 脚本会自动从游戏日志 / webCaches 里提取（需先在游戏内打开一次「跃迁 -> 查看详情」）；
@@ -287,16 +295,47 @@ class GachaAPI:
         path = API_PATH_COLLAB if collab else API_PATH
         return f"{self.host}{path}?{urllib.parse.urlencode(params)}"
 
-    def probe(self) -> Tuple[bool, str]:
-        """用 1 条记录验证链接是否还有效。"""
+    def _first_page(self) -> Tuple[bool, str, dict]:
+        """取角色池第 1 页：一次请求同时完成「链接探活」和「账号识别」。"""
         try:
             data = http_get_json(self.build("11", 1, "0", False))
         except RuntimeError as exc:
-            return False, str(exc)
+            return False, str(exc), {}
         code = data.get("retcode", -999)
         if code == 0:
-            return True, "ok"
-        return False, f"retcode={code} {RETCODE_HINT.get(code, data.get('message', ''))}"
+            return True, "ok", data
+        return False, f"retcode={code} {RETCODE_HINT.get(code, data.get('message', ''))}", {}
+
+    def probe(self) -> Tuple[bool, str]:
+        """用 1 条记录验证链接是否还有效。"""
+        ok, msg, _ = self._first_page()
+        return ok, msg
+
+    def probe_uid(self) -> Tuple[bool, str, str]:
+        """探活并识别这条链接属于哪个账号，返回 (是否有效, 说明, UID)。
+
+        接口响应的 data 顶层**没有** uid 字段（实测只有 list/page/region/size），
+        只能从记录里取；角色池可能一条都没有（新号 / 从没抽过角色池），
+        所以再依次退到常驻池、新手池各试一次。全空时返回空 UID，由调用方决定是否跳过。
+        """
+        ok, msg, data = self._first_page()
+        if not ok:
+            return False, msg, ""
+
+        def uid_of(payload: dict) -> str:
+            lst = (payload.get("data") or {}).get("list") or []
+            return str(lst[0].get("uid", "")) if lst else ""
+
+        uid = uid_of(data)
+        for gtype in ("1", "2"):  # 常驻 → 新手，任意一个有记录即可确认账号
+            if uid:
+                break
+            try:
+                uid = uid_of(http_get_json(self.build(gtype, 1, "0", False)))
+            except RuntimeError:
+                continue
+        return True, "ok", uid
+
 
     def fetch_pool(self, gacha_type: str, collab: bool) -> List[dict]:
         """分页拉完一个卡池。联动池接口在部分服不存在（404），静默当作 0 条。"""
@@ -332,6 +371,8 @@ class Store:
     def __init__(self, root: Path):
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
+        # 每个账号各自的链接缓存（多账号核心）：{uid: {url, game_biz, saved_at}}
+        self.urls_path = self.root / "urls.json"
 
     def path(self, uid: str) -> Path:
         return self.root / f"warp_{uid}.json"
@@ -346,6 +387,63 @@ class Store:
         p = self.path(uid)
         p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         return p
+
+    # ---------------- 每账号链接缓存 ----------------
+
+    def load_urls(self) -> Dict[str, dict]:
+        if is_file_safe(self.urls_path):
+            try:
+                data = json.loads(self.urls_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (ValueError, OSError):
+                pass
+        return {}
+
+    def save_url(self, uid: str, url: str, game_biz: str = "") -> None:
+        """记下「哪个账号用哪条链接」。没有 uid 就无从归属，直接丢弃。"""
+        if not uid:
+            return
+        data = self.load_urls()
+        data[uid] = {
+            "url": url,
+            "game_biz": game_biz,
+            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        self.urls_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 旧版本只认 last_url.txt，继续写一份保持兼容（它只表示"最近用过的链接"）
+        try:
+            (self.root / "last_url.txt").write_text(url, encoding="utf-8")
+        except OSError:
+            pass
+
+    def accounts(self) -> List[dict]:
+        """扫描本地所有账号档案，返回 --list 用的摘要。"""
+        cached = self.load_urls()
+        out: List[dict] = []
+        for f in sorted(self.root.glob("warp_*.json")):
+            uid = f.stem[len("warp_"):]
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            pools = {k: v for k, v in data.items() if isinstance(v, list) and v}
+            times = [r.get("time", "") for v in pools.values() for r in v if r.get("time")]
+            out.append({
+                "uid": uid,
+                "total": sum(len(v) for v in pools.values()),
+                "five": sum(1 for v in pools.values() for r in v
+                            if str(r.get("rank_type")) == "5"),
+                "last": max(times) if times else "-",
+                "pools": {k: len(v) for k, v in pools.items()},
+                "cached": uid in cached,
+                "file": f,
+            })
+        return out
+
 
 
 def merge(old: Dict[str, List[dict]], new: Dict[str, List[dict]]) -> Tuple[Dict[str, List[dict]], int]:
@@ -456,40 +554,166 @@ def print_stats(data: Dict[str, List[dict]]) -> None:
 
 # ---------------------------------------------------------------- 主流程
 
-def resolve_url(args: argparse.Namespace, store: Store) -> Optional[str]:
-    cache_file = store.root / "last_url.txt"
+MAX_PROBE = 16        # 每次启动最多探活多少条候选链接
+MAX_FAIL_RUN = 4      # 无任何成功时，连续失效这么多条就认为更老的也过期了
 
-    if args.url:
-        return args.url.strip()
 
-    if not args.no_cache and is_file_safe(cache_file):
-        cached = cache_file.read_text(encoding="utf-8").strip()
-        if cached:
-            print("使用上次保存的跃迁链接（--url 可覆盖）。")
-            return cached
+def url_candidates(args: argparse.Namespace, store: Store) -> List[str]:
+    """按「最可能有效」排序收集候选链接。
 
+    顺序：上次成功用的链接 → 各账号缓存 → 游戏日志（新的在前）。
+    上次成功用的排第一很关键：它是脚本自己验证通过的链接，命中率最高；
+    日志里往往混着几十条历史 authkey，排前面会把请求浪费在过期链接上。
+    """
+    urls: List[str] = []
+
+    legacy = store.root / "last_url.txt"
+    if not args.no_cache and is_file_safe(legacy):
+        urls.append(legacy.read_text(encoding="utf-8").strip())
+    if not args.no_cache:
+        for item in store.load_urls().values():
+            if isinstance(item, dict) and item.get("url"):
+                urls.append(str(item["url"]))
     if not args.no_auto:
-        print("正在从游戏日志 / webCaches 自动提取跃迁链接...")
-        for url in auto_find_urls(args.log):
-            try:
-                api = GachaAPI(url, args.lang)
-            except ValueError:
-                continue
-            ok, msg = api.probe()
-            if ok:
-                print("✓ 已找到有效链接（来自本机游戏缓存）。")
-                return url
-            print(f"  跳过无效链接：{msg}")
+        urls.extend(auto_find_urls(args.log))
+
+    seen = set()
+    out: List[str] = []
+    for u in urls:
+        if not u.startswith("http"):
+            continue
+        try:
+            key = GachaAPI(u).authkey
+        except ValueError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(u)
+    return out
+
+
+def manual_input() -> Optional[str]:
+    """自动提取全失败时的手动粘贴兜底。"""
+    # 非交互环境（计划任务 / 管道 / CI）里 input() 会一直挂着，必须先判断
+    try:
+        interactive = sys.stdin is not None and sys.stdin.isatty()
+    except (AttributeError, OSError):
+        interactive = False
+    if not interactive:
+        print("\n  当前不是交互终端，跳过手动粘贴。")
+        print("  请改用：py starrail_warp.py --url \"<含 authkey 的完整链接>\"")
+        return None
 
     print("\n自动提取失败。请按下面的步骤手动获取链接：")
-    print("  1. 打开游戏 → 跃迁 → 左下角「查看详情」")
-    print("  2. 等待页面加载后，把浏览器/工具里以 https:// 开头、含 authkey= 的链接复制出来")
-    print("  3. 粘贴到下面（回车确认）\n")
+    print("  1. 打开游戏 → 跃迁 → 左下角「查看详情」（这一步才会生成新的 authkey）")
+    print("  2. 等页面加载出来后，复制含 authkey= 的完整链接")
+    print("  3. 粘贴到下面回车；也可以下次直接 py starrail_warp.py --url \"<链接>\" 传入\n")
     try:
         pasted = input("跃迁链接> ").strip()
     except EOFError:
         return None
     return pasted or None
+
+
+def probe_one(url: str, lang: str) -> Tuple[bool, str, str]:
+    """探活单条链接，返回 (是否有效, 说明, UID)。"""
+    try:
+        api = GachaAPI(url, lang)
+    except ValueError as exc:
+        return False, str(exc), ""
+    return api.probe_uid()
+
+
+def resolve_targets(args: argparse.Namespace, store: Store) -> List[Tuple[str, str]]:
+    """确定本次要抓的账号，返回 [(UID, 链接), ...]。
+
+    多账号的关键点：authkey 与账号一一绑定，想抓另一个账号只能「在该账号下重新
+    打开一次游戏内的跃迁详情」拿到新链接。所以这里不去猜，而是把日志/缓存里所有
+    还能用的链接都探一遍、按 UID 归组，一次把能更新到的账号全部更新掉。
+    """
+    # 1) 显式指定链接：只抓这一个账号
+    if args.url:
+        ok, msg, uid = probe_one(args.url, args.lang)
+        if not ok:
+            print(f"链接不可用：{msg}")
+            print("提示：authkey 约 24 小时过期。重进游戏打开一次「跃迁→查看详情」再试。")
+            return []
+        if not uid:
+            print("链接有效，但该账号没有任何跃迁记录。")
+        return [(uid, args.url.strip())]
+
+    # 2) 自动模式：候选链接逐条探活，按 UID 归组（同一账号只留第一条有效链接）
+    cands = url_candidates(args, store)
+    if cands:
+        limit = min(len(cands), MAX_PROBE)
+        print(f"发现 {len(cands)} 条候选链接，正在验证（最多 {limit} 条）…")
+        by_uid: Dict[str, str] = {}
+        fails: List[str] = []
+        fail_run = 0
+        for i, url in enumerate(cands[:limit], 1):
+            ok, msg, uid = probe_one(url, args.lang)
+            if not ok:
+                fail_run += 1
+                fails.append(msg)
+                if fail_run >= MAX_FAIL_RUN and not by_uid:
+                    # 日志是新的在前，连续几条都失效 → 更早的 authkey 必然也过期
+                    print(f"  连续 {fail_run} 条链接失效，不再继续验证。")
+                    break
+                continue
+            fail_run = 0
+            if not uid:
+                print(f"  [{i}] 链接有效，但该账号没有任何跃迁记录，跳过。")
+                continue
+            if uid in by_uid:
+                continue
+            by_uid[uid] = url
+            print(f"  [{i}] ✓ UID {uid} 链接有效")
+
+        if args.account:
+            hit = by_uid.get(args.account)
+            if not hit:
+                print(f"\n没有找到 UID {args.account} 的可用链接。")
+                print("抓这个账号的步骤：游戏内登出 → 登录该账号 → 跃迁 → 查看详情 → 重跑本脚本。")
+                return []
+            return [(args.account, hit)]
+        if by_uid:
+            return list(by_uid.items())
+        print("\n所有候选链接都已失效（多半是还没重新打开游戏内的跃迁详情）。")
+        if fails:
+            print(f"  最后一次失败原因：{fails[-1]}")
+    else:
+        print("没有找到任何候选链接（游戏日志里还没有 authkey）。")
+
+    # 3) 手动粘贴兜底
+    pasted = manual_input()
+    if not pasted:
+        return []
+    ok, msg, uid = probe_one(pasted, args.lang)
+    if not ok:
+        print(f"链接不可用：{msg}")
+        return []
+    return [(uid, pasted)]
+
+
+def print_accounts(store: Store) -> None:
+    """--list：列出本地所有账号档案，不联网。"""
+    accounts = store.accounts()
+    if not accounts:
+        print(f"{store.root} 下还没有任何账号数据。")
+        return
+    print(f"\n本地已保存 {len(accounts)} 个账号（数据目录：{store.root}）\n")
+    print(f"  {'UID':<12}{'抽数':>6}{'五星':>6}  {'最近记录':<12} {'链接':<6} 卡池分布")
+    print("  " + "-" * 82)
+    for a in accounts:
+        pools = " ".join(f"{k.replace('跃迁', '')}:{v}" for k, v in a["pools"].items())
+        print(f"  {a['uid']:<12}{a['total']:>6}{a['five']:>6}  {a['last'][:10]:<12} "
+              f"{'有' if a['cached'] else '无':<6} {pools}")
+    print("\n数据文件：")
+    for a in accounts:
+        print(f"  {a['file']}")
+    print("\n只更新某个账号：py starrail_warp.py --account <UID>")
+
 
 
 def fetch_all(api: GachaAPI) -> Tuple[Dict[str, List[dict]], str]:
@@ -514,19 +738,27 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="获取崩坏：星穹铁道的跃迁（抽卡）记录",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="多账号：游戏内登出 → 登录目标账号 → 跃迁 → 查看详情 → 重跑本脚本。\n"
+               "脚本会把所有还能用的链接按 UID 归组，一次更新全部账号。",
     )
-    ap.add_argument("--url", help="跃迁记录链接（含 authkey）")
+    ap.add_argument("--url", help="跃迁记录链接（含 authkey），只抓这一个账号")
+    ap.add_argument("--account", metavar="UID", help="只更新指定 UID 的账号")
+    ap.add_argument("--list", action="store_true", help="列出本地已保存的账号（不联网）")
     ap.add_argument("--out", default=None, help="数据目录，默认 ~/.starrail_warp")
     ap.add_argument("--lang", default=DEFAULT_LANG, help=f"返回语言，默认 {DEFAULT_LANG}")
     ap.add_argument("--log", default=None, help="手动指定 Player.log 路径")
     ap.add_argument("--no-auto", action="store_true", help="跳过自动提取链接")
-    ap.add_argument("--no-cache", action="store_true", help="忽略上次保存的链接")
+    ap.add_argument("--no-cache", action="store_true", help="忽略之前保存的链接")
     ap.add_argument("--stats-only", action="store_true", help="只看本地统计，不联网")
     ap.add_argument("--csv", action="store_true", help="额外导出 CSV")
     args = ap.parse_args()
 
     root = Path(args.out) if args.out else Path.home() / ".starrail_warp"
     store = Store(root)
+
+    if args.list:
+        print_accounts(store)
+        return 0
 
     if args.stats_only:
         files = sorted(store.root.glob("warp_*.json"))
@@ -539,46 +771,50 @@ def main() -> int:
             print_stats(data)
         return 0
 
-    url = resolve_url(args, store)
-    if not url:
-        print("没有可用的跃迁链接，退出。")
+    targets = resolve_targets(args, store)
+    if not targets:
+        if not (args.account or args.url):
+            print("\n没有可用的跃迁链接，退出。")
+            print("换账号：游戏内登出 → 登录目标账号 → 跃迁 → 左下角「查看详情」→ 重跑本脚本。")
         return 2
 
-    try:
-        api = GachaAPI(url, args.lang)
-    except ValueError as exc:
-        print(f"链接无效：{exc}")
-        return 2
+    updated = 0
+    for uid_hint, url in targets:
+        try:
+            api = GachaAPI(url, args.lang)
+        except ValueError as exc:
+            print(f"链接无效：{exc}")
+            continue
+        if uid_hint or len(targets) > 1:
+            print(f"\n{'=' * 62}\n账号 UID {uid_hint or '未知'}\n{'=' * 62}")
+        print(f"链接有效（{api.host}，game_biz={api.game_biz}）")
+        try:
+            fresh, uid = fetch_all(api)
+        except RuntimeError as exc:
+            print(f"拉取失败：{exc}")
+            continue
 
-    ok, msg = api.probe()
-    if not ok:
-        print(f"链接不可用：{msg}")
-        return 1
-    print(f"链接有效（{api.host}，game_biz={api.game_biz}）\n")
+        uid = uid or uid_hint
+        if not uid:
+            print("没有拉到任何记录，且无法确认 UID，跳过保存。")
+            continue
 
-    try:
-        fresh, uid = fetch_all(api)
-    except RuntimeError as exc:
-        print(f"拉取失败：{exc}")
-        return 1
+        store.save_url(uid, url, api.game_biz)   # 记住「这个账号用这条链接」
+        old = store.load(uid)
+        merged, added = merge(old, fresh)
+        saved = store.save(uid, merged)
+        print(f"\nUID {uid}：本次 {sum(len(v) for v in fresh.values())} 条，"
+              f"新增 {added} 条，累计 {sum(len(v) for v in merged.values())} 条")
+        print(f"数据文件：{saved}")
+        if args.csv:
+            print(f"CSV：{export_csv(merged, store.root / f'warp_{uid}.csv')}")
+        print_stats(merged)
+        updated += 1
 
-    if not uid:
-        print("没有拉到任何记录，可能该账号确实没有跃迁数据。")
-        return 0
-
-    (store.root / "last_url.txt").write_text(url, encoding="utf-8")
-
-    old = store.load(uid)
-    merged, added = merge(old, fresh)
-    saved = store.save(uid, merged)
-    print(f"\nUID {uid}：本次 {sum(len(v) for v in fresh.values())} 条，"
-          f"新增 {added} 条，累计 {sum(len(v) for v in merged.values())} 条")
-    print(f"数据文件：{saved}")
-    if args.csv:
-        print(f"CSV：{export_csv(merged, store.root / f'warp_{uid}.csv')}")
-
-    print_stats(merged)
-    return 0
+    if len(targets) > 1:
+        print(f"\n共发现 {len(targets)} 个账号，成功更新 {updated} 个。")
+        print_accounts(store)
+    return 0 if updated else 1
 
 
 if __name__ == "__main__":
