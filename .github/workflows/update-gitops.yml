@@ -24,62 +24,60 @@ jobs:
 
       - name: Set image tag
         run: echo "IMAGE_TAG=v${{ github.run_number }}" >> $GITHUB_ENV
+
       - name: Prepare isolated Docker config
         run: mkdir -p "$RUNNER_TEMP/.docker-temp"
 
-
       - name: Set up Docker Buildx
+        id: buildx
         uses: docker/setup-buildx-action@v3
         with:
           driver-opts: |
-              network=host
-              env.http_proxy=${{ secrets.BUILD_HTTP_PROXY }}
-              env.https_proxy=${{ secrets.BUILD_HTTP_PROXY }}
-              "env.no_proxy=${{ secrets.HARBOR_HOST }},${{ secrets.HARBOR_REGISTRY }},localhost,127.0.0.1"
+            network=host
+            env.http_proxy=${{ secrets.BUILD_HTTP_PROXY }}
+            env.https_proxy=${{ secrets.BUILD_HTTP_PROXY }}
+            "env.no_proxy=${{ secrets.HARBOR_HOST }},${{ secrets.HARBOR_REGISTRY }},localhost,127.0.0.1"
           buildkitd-config-inline: |
+            debug = true
             [registry."${{ secrets.HARBOR_REGISTRY }}"]
               http = true
               insecure = true
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/.docker-temp
 
-      - name: Probe Harbor from inside buildkitd
-        if: always()
-        env:
-           REG: ${{ secrets.HARBOR_REGISTRY }}
-           USER: ${{ secrets.HARBOR_USERNAME }}
-           PASS: ${{ secrets.HARBOR_PASSWORD }}
-           PROJ: ${{ env.HARBOR_PROJECT }}
-        run: |
-           CID=$(docker ps -q --filter "name=buildx_buildkit" | head -1)
-           echo "=== buildkitd 容器内实际生效的 proxy env ==="
-           docker exec "$CID" env | grep -i proxy || echo "(none)"
-           echo "=== 容器内无凭据请求 /v2/ ==="
-           docker exec "$CID" sh -c 'wget -S -O /dev/null "http://'"$REG"'/v2/" 2>&1 | head -6'
-           echo "=== 容器内带凭据申请 push token（与 buildx 相同接口）==="
-           docker exec "$CID" sh -c 'wget -S -O /dev/null "http://'"$USER"':'"$PASS"'@'"$REG"'/service/token?service=harbor-registry&scope=repository:'"$PROJ"'/my-app:pull,push" 2>&1 | head -8'
-          
-          
       - name: Validate Harbor configuration
         shell: bash
         run: |
-            set -euo pipefail
-            test -n "${HARBOR_REGISTRY}" || {
-             echo "HARBOR_REGISTRY secret is missing"
-             exit 1
-            }
-            test -n "${HARBOR_USERNAME}" || {
-             echo "HARBOR_USERNAME secret is missing"
-             exit 1
-            }
-            test -n "${HARBOR_PASSWORD}" || {
-             echo "HARBOR_PASSWORD secret is missing"
-             exit 1
-            }
+          set -euo pipefail
+          test -n "${HARBOR_REGISTRY}" || { echo "HARBOR_REGISTRY secret is missing"; exit 1; }
+          test -n "${HARBOR_USERNAME}" || { echo "HARBOR_USERNAME secret is missing"; exit 1; }
+          test -n "${HARBOR_PASSWORD}" || { echo "HARBOR_PASSWORD secret is missing"; exit 1; }
         env:
           HARBOR_REGISTRY: ${{ secrets.HARBOR_REGISTRY }}
           HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
           HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+
+      - name: Check HARBOR_HOST vs HARBOR_REGISTRY
+        run: |
+          if [ -z "${{ secrets.HARBOR_HOST }}" ]; then
+            echo ">>> HARBOR_HOST 是空的"
+          fi
+          if [ "${{ secrets.HARBOR_HOST }}" = "${{ secrets.HARBOR_REGISTRY }}" ]; then
+            echo "HARBOR_HOST == HARBOR_REGISTRY（no_proxy 单值即可覆盖）"
+          else
+            echo ">>> HARBOR_HOST != HARBOR_REGISTRY（no_proxy 必须同时覆盖两者）"
+          fi
+
+      - name: Compare /v2/ response direct vs via proxy
+        env:
+          PROXY: ${{ secrets.BUILD_HTTP_PROXY }}
+          REG: ${{ secrets.HARBOR_REGISTRY }}
+        run: |
+          echo "=== 直连 /v2/（正常应包含 WWW-Authenticate）==="
+          curl -sS -i --noproxy '*' --max-time 15 "http://$REG/v2/" | head -8 || true
+          echo ""
+          echo "=== 强制走代理 /v2/（若这里没有 WWW-Authenticate，即代理破坏了鉴权 challenge）==="
+          curl -sS -i --proxy "$PROXY" --max-time 15 "http://$REG/v2/" | head -8 || true
 
       - name: Login to Harbor
         uses: docker/login-action@v3
@@ -88,27 +86,22 @@ jobs:
           username: ${{ secrets.HARBOR_USERNAME }}
           password: ${{ secrets.HARBOR_PASSWORD }}
         env:
-           DOCKER_CONFIG: ${{ runner.temp }}/.docker-temp
-
+          DOCKER_CONFIG: ${{ runner.temp }}/.docker-temp
 
       - name: Pinpoint Harbor 401
         env:
-            DOCKER_CONFIG: ${{ runner.temp }}/.docker-temp
+          DOCKER_CONFIG: ${{ runner.temp }}/.docker-temp
         run: |
-            echo "=== 1. 项目是否存在 & 是否为 ProxyCache（返回 [] 则项目不存在）==="
-            curl -sS -u "${{ secrets.HARBOR_USERNAME }}:${{ secrets.HARBOR_PASSWORD }}" \
-              "http://${{ env.HARBOR_REGISTRY }}/api/v2.0/projects?name=${{ env.HARBOR_PROJECT }}"
-            echo ""
-
-            echo "=== 2. 查看 /v2/ 的 WWW-Authenticate（确认 token realm 和 service）==="
-                  curl -sS -I "http://${{ env.HARBOR_REGISTRY }}/v2/" | grep -iE 'HTTP/|www-authenticate'
-
-            echo "=== 3. 直接测试 push token 申请（与 buildx push 完全相同的鉴权接口）==="
-            curl -sS -i -u "${{ secrets.HARBOR_USERNAME }}:${{ secrets.HARBOR_PASSWORD }}" \
-                  "http://${{ env.HARBOR_REGISTRY }}/service/token?service=harbor-registry&scope=repository:${{ env.HARBOR_PROJECT }}/my-app:pull,push" \
-                  | sed -E 's/"(token|access_token)":"[^"]*"/"\1":"***"/g' | head -n 20
-
-
+          echo "=== 1. 项目是否存在 & 是否为 ProxyCache ==="
+          curl -sS --noproxy '*' -u "${{ secrets.HARBOR_USERNAME }}:${{ secrets.HARBOR_PASSWORD }}" \
+            "http://${{ env.HARBOR_REGISTRY }}/api/v2.0/projects?name=${{ env.HARBOR_PROJECT }}" || true
+          echo ""
+          echo "=== 2. 直连 /v2/ 的 WWW-Authenticate ==="
+          curl -sS -I --noproxy '*' "http://${{ env.HARBOR_REGISTRY }}/v2/" | grep -iE 'HTTP/|www-authenticate' || true
+          echo "=== 3. 直连测试 push token 申请 ==="
+          curl -sS -i --noproxy '*' -u "${{ secrets.HARBOR_USERNAME }}:${{ secrets.HARBOR_PASSWORD }}" \
+            "http://${{ env.HARBOR_REGISTRY }}/service/token?service=harbor-registry&scope=repository:${{ env.HARBOR_PROJECT }}/my-app:pull,push" \
+            | sed -E 's/"(token|access_token)":"[^"]*"/"\1":"***"/g' | head -n 12 || true
 
       - name: Build and push image
         uses: docker/build-push-action@v5
@@ -117,9 +110,56 @@ jobs:
           push: true
           tags: ${{ env.HARBOR_REGISTRY }}/${{ env.HARBOR_PROJECT }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
         env:
-           DOCKER_CONFIG: ${{ runner.temp }}/.docker-temp
+          DOCKER_CONFIG: ${{ runner.temp }}/.docker-temp
 
-        
+      # ===== 诊断步骤（问题解决后可整段删除）=====
+      - name: Probe Harbor from inside buildkitd
+        if: always()
+        env:
+          REG: ${{ secrets.HARBOR_REGISTRY }}
+          USER: ${{ secrets.HARBOR_USERNAME }}
+          PASS: ${{ secrets.HARBOR_PASSWORD }}
+          PROJ: ${{ env.HARBOR_PROJECT }}
+        run: |
+          BUILDER="${{ steps.buildx.outputs.name }}"
+          echo "本次 builder: $BUILDER"
+          CID=$(docker ps -aq --filter "name=^buildx_buildkit_${BUILDER}0$" | head -1)
+          if [ -z "$CID" ]; then
+            echo ">>> 当前 builder 容器不存在，尝试 bootstrap..."
+            docker buildx inspect --bootstrap "$BUILDER" || true
+            CID=$(docker ps -q --filter "name=^buildx_buildkit_${BUILDER}0$" | head -1)
+          fi
+          if [ -z "$CID" ]; then
+            CID=$(docker ps -aq --filter "name=buildx_buildkit" | head -1)
+          fi
+          if [ -z "$CID" ]; then
+            echo "!!! 没有 buildkitd 容器，跳过探测"
+            exit 0
+          fi
+          if [ "$(docker inspect -f '{{.State.Running}}' "$CID" 2>/dev/null)" != "true" ]; then
+            echo ">>> 容器未运行，尝试启动..."
+            docker start "$CID" || true
+          fi
+          echo "探测容器: $(docker inspect -f '{{.Name}}' "$CID")"
+          echo "=== 容器内实际生效的 proxy env ==="
+          docker exec "$CID" env | grep -i proxy || echo "(none)"
+          echo "=== no_proxy 是否覆盖推送地址 ==="
+          NP=$(docker exec "$CID" env | grep -i '^no_proxy=' | cut -d= -f2-)
+          if echo ",$NP," | grep -qF ",$REG,"; then
+            echo "no_proxy 已覆盖 registry 地址 -> buildkitd 对 Harbor 直连（不走代理）"
+          else
+            echo ">>> no_proxy 未覆盖 registry 地址 -> buildkitd 对 Harbor 会走代理"
+          fi
+          echo "=== 容器内直连 /v2/（不走代理；401 属正常 challenge）==="
+          docker exec "$CID" sh -c 'unset http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; wget -S -O /dev/null "http://'"$REG"'/v2/" 2>&1 | head -6' || true
+          echo "=== 容器内带凭据申请 push token —— 直连 ==="
+          docker exec "$CID" sh -c 'unset http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; wget -S -O /dev/null "http://'"$USER"':'"$PASS"'@'"$REG"'/service/token?service=harbor-registry&scope=repository:'"$PROJ"'/my-app:pull,push" 2>&1 | head -10' || true
+          echo "=== 容器内带凭据申请 push token —— 走代理 ==="
+          docker exec "$CID" sh -c 'wget -S -O /dev/null "http://'"$USER"':'"$PASS"'@'"$REG"'/service/token?service=harbor-registry&scope=repository:'"$PROJ"'/my-app:pull,push" 2>&1 | head -10' || true
+          echo "=== buildkitd 日志尾部（debug=true，含 token 请求细节）==="
+          docker logs --tail 100 "$CID" 2>&1 | tail -60 || true
+      # ===== 诊断步骤结束 =====
+
       - name: Checkout deploy repo
         uses: actions/checkout@v4
         with:
@@ -129,19 +169,15 @@ jobs:
 
       - name: Install yq
         run: |
-           set -euo pipefail
-
-           YQ_DIR="$RUNNER_TEMP/bin"
-           mkdir -p "$YQ_DIR"
-
-           curl --fail --location --show-error --retry 5 \
-                -o "$YQ_DIR/yq" \
-                https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
-
-           chmod +x "$YQ_DIR/yq"
-           echo "$YQ_DIR" >> "$GITHUB_PATH"
-
-           "$YQ_DIR/yq" --version
+          set -euo pipefail
+          YQ_DIR="$RUNNER_TEMP/bin"
+          mkdir -p "$YQ_DIR"
+          curl --fail --location --show-error --retry 5 \
+            -o "$YQ_DIR/yq" \
+            https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          chmod +x "$YQ_DIR/yq"
+          echo "$YQ_DIR" >> "$GITHUB_PATH"
+          "$YQ_DIR/yq" --version
 
       - name: Update image tag in values.yaml
         run: |
